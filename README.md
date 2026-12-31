@@ -33,6 +33,7 @@
 - **修复 `exec 8>&- 2>/dev/null` 吞掉终端提示的 Bug**：移除 `acquire_op_lock()` / `release_op_lock()` 中对 `exec` 的 `2>/dev/null` 重定向，避免安装/刷新后整个交互菜单进程的 `stderr` 被永久重定向到 `/dev/null` 导致 `read -p` 提示文字隐身。
 - **检测受限自动刷新 IP 且严格校验锁定后复测**：交互菜单选项 `3` 与 `warp-google check` 一旦检出 WARP 出口异常或疑似送中，自动调用 `refresh_warp_ip` 轮换；同时移除 `probe_warp_endpoint()` 最终切栈后的 `|| true`，必须复测通过才算刷新成功，避免重启切栈分到送中 IP 后仍误报成功。
 - **修复纯 IPv4 宿主机直连 IPv6 字面量刷屏报错**：当检测到宿主机无 IPv6 出口（`VPS_HAS_V6 != "true"`）时，在 Sing-box 路由规则末尾（Google/AI 规则之后、`final: "direct"` 之前）自动追加 `{ "ip_cidr": ["::/0"], "outbound": "block" }`，避免非 Google/AI 的 IPv6 字面量连接（如 Apple CDN `2620:149::/32`）持续向 `sing-box.log` 写入 `connect: network is unreachable`。
+- **新增脚本原地更新**：新增交互菜单选项 `7` 与 `warp-google update` 子命令，自动拉取最新版本并做 `bash -n` 校验与差异比对，原子覆盖且不中断现有 WARP 服务。
 
 ---
 
@@ -56,6 +57,7 @@ warp-google status    # 查看当前分流模式、出口 IP 与地区状态
 warp-google check     # 立即检测 Google 识别地区与 Gemini 可用性
 warp-google refresh   # 手动刷新 WARP 出口 IP
 warp-google logs      # 查看运行日志与每小时巡检定时器状态
+warp-google update    # 更新脚本为最新版本（不中断服务）
 warp-google uninstall # 彻底卸载并恢复纯净网络
 ```
 

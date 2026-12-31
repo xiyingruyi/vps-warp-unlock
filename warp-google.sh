@@ -1613,6 +1613,50 @@ auto_check_warp() {
     fi
 }
 
+update_self_script() {
+    SCRIPT_UPDATED=0
+    print_info "正在检查并拉取最新版 warp-google.sh..."
+    mkdir -p "$INSTALL_DIR"
+    local ts
+    ts=$(date +%s)
+    local tmp_new
+    tmp_new=$(mktemp /tmp/warp-google-update.XXXXXX.sh)
+    local urls=(
+        "https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh?t=${ts}"
+        "https://ghfast.top/https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh"
+    )
+
+    local ok=0
+    local u
+    for u in "${urls[@]}"; do
+        if curl -fsSL -H "Cache-Control: no-cache" -m 15 -o "$tmp_new" "$u" 2>/dev/null; then
+            if head -n 1 "$tmp_new" | grep -q '^#!/usr/bin/env bash' && bash -n "$tmp_new" >/dev/null 2>&1; then
+                ok=1
+                break
+            fi
+        fi
+    done
+
+    if [[ $ok -ne 1 ]]; then
+        rm -f "$tmp_new"
+        print_err "拉取最新版脚本失败或校验未通过，已保持当前版本不变。"
+        return 1
+    fi
+
+    if [[ -f "$SCRIPT_INSTALLED" ]] && cmp -s "$tmp_new" "$SCRIPT_INSTALLED"; then
+        rm -f "$tmp_new"
+        print_ok "当前脚本已是最新版本，无需更新。"
+        return 0
+    fi
+
+    chmod 711 "$tmp_new"
+    mv -f "$tmp_new" "$SCRIPT_INSTALLED"
+    ln -sf "$SCRIPT_INSTALLED" "$BIN_LINK"
+    SCRIPT_UPDATED=1
+    print_ok "脚本已更新为最新版本！(现有 WARP 服务不受影响)"
+    return 0
+}
+
 uninstall_all() {
     acquire_op_lock || return 1
     print_info "正在彻底卸载 warp-google-unlock 并恢复纯净网络..."
@@ -1634,16 +1678,17 @@ show_menu() {
         show_status
         echo -e " ${GREEN}1.${PLAIN} 智能运行 (清理旧版残留 + 检测送中 + 部署 WARP 解锁)"
         echo -e " ${GREEN}2.${PLAIN} 强制安装 / 切换模式 (TUN 透明分流 ↔ SOCKS5/HTTP 代理)"
-        echo -e " ${GREEN}3.${PLAIN} 立即检测原生出口与当前 WARP 解锁状态"
+        echo -e " ${GREEN}3.${PLAIN} 立即检测原生出口与当前 WARP 解锁状态 (异常自动刷新 IP)"
         echo -e " ${GREEN}4.${PLAIN} 手动刷新 WARP 出口 IP (双栈优选 + 自动避开送中)"
         echo -e " ${GREEN}5.${PLAIN} 开启 / 关闭 每小时自动检测送中与自愈"
         echo -e " ${GREEN}6.${PLAIN} 查看运行日志与巡检状态"
-        echo -e " ${RED}7.${PLAIN} 彻底卸载并恢复原生网络"
+        echo -e " ${GREEN}7.${PLAIN} 更新脚本为最新版本"
+        echo -e " ${RED}8.${PLAIN} 彻底卸载并恢复原生网络"
         echo -e " ${GREEN}0.${PLAIN} 退出"
         print_sep
 
         local choice
-        if ! read -p "请输入选项 [0-7, 默认 1]: " choice; then
+        if ! read -p "请输入选项 [0-8, 默认 1]: " choice; then
             exit 0
         fi
         choice=${choice:-1}
@@ -1685,6 +1730,14 @@ show_menu() {
                 read -p "按回车键继续..."
                 ;;
             7)
+                if update_self_script && [[ "${SCRIPT_UPDATED:-0}" == "1" ]]; then
+                    print_info "正在重启并载入最新版脚本..."
+                    sleep 1
+                    exec "$SCRIPT_INSTALLED"
+                fi
+                read -p "按回车键继续..."
+                ;;
+            8)
                 read -p "确定要彻底卸载 warp-google-unlock 吗？[y/N]: " c_ans
                 if [[ "$c_ans" == "y" || "$c_ans" == "Y" ]]; then
                     uninstall_all
@@ -1729,6 +1782,9 @@ case "${1:-}" in
         ;;
     logs)
         show_logs
+        ;;
+    update)
+        update_self_script
         ;;
     uninstall)
         uninstall_all
