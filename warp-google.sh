@@ -178,21 +178,21 @@ detect_vps_stack() {
     def_if6=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)!="warp-tun" && $(i+1)!~/^tun/) {print $(i+1); exit}}')
 
     if [[ -n "$def_if4" ]]; then
-        if curl -s4 --interface "$def_if4" -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
+        if curl -s4 --interface "$def_if4" --retry 1 --retry-delay 1 -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
             VPS_HAS_V4="true"
-        elif [[ $has_tun -eq 0 ]] && curl -s4 -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
+        elif [[ $has_tun -eq 0 ]] && curl -s4 --retry 1 --retry-delay 1 -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
             VPS_HAS_V4="true"
         fi
-    elif [[ $has_tun -eq 0 ]] && curl -s4 -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
+    elif [[ $has_tun -eq 0 ]] && curl -s4 --retry 1 --retry-delay 1 -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
         VPS_HAS_V4="true"
     fi
 
     if [[ -n "$def_if6" ]]; then
-        if curl -s6 --interface "$def_if6" -m 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1; then
+        if curl -s6 --interface "$def_if6" --retry 1 --retry-delay 1 -m 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1; then
             VPS_HAS_V6="true"
         fi
     elif [[ $has_tun -eq 0 ]] && ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1; then
-        if curl -s6 -m 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1; then
+        if curl -s6 --retry 1 --retry-delay 1 -m 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1; then
             VPS_HAS_V6="true"
         fi
     fi
@@ -289,6 +289,8 @@ install_singbox_core() {
     mkdir -p "$INSTALL_DIR/bin" "$CONF_DIR" "$RULES_DIR"
     chmod 700 "$CONF_DIR"
     if [[ -x "$SB_BIN" ]] && "$SB_BIN" version >/dev/null 2>&1; then
+        chown root:root "$SB_BIN" 2>/dev/null || true
+        chmod 755 "$SB_BIN" 2>/dev/null || true
         return 0
     fi
 
@@ -297,8 +299,7 @@ install_singbox_core() {
         local sys_ver
         sys_ver=$(sing-box version 2>/dev/null | awk '/sing-box version/ {print $3}')
         if [[ "$sys_ver" == "$SB_VERSION" ]]; then
-            cp -f "$(command -v sing-box)" "$SB_BIN"
-            chmod +x "$SB_BIN"
+            install -o root -g root -m 755 "$(command -v sing-box)" "$SB_BIN"
             print_ok "已复用本机 Sing-box v${SB_VERSION} 到隔离目录。"
             return 0
         fi
@@ -333,8 +334,7 @@ install_singbox_core() {
     local tmp_dir
     tmp_dir=$(mktemp -d /tmp/warp-sb-ext.XXXXXX)
     tar -xzf "$tmp_tgz" -C "$tmp_dir"
-    mv "${tmp_dir}/sing-box-${SB_VERSION}-linux-${ARCH}/sing-box" "$SB_BIN"
-    chmod +x "$SB_BIN"
+    install -o root -g root -m 755 "${tmp_dir}/sing-box-${SB_VERSION}-linux-${ARCH}/sing-box" "$SB_BIN"
     rm -rf "$tmp_tgz" "$tmp_dir"
 
     if ! "$SB_BIN" version >/dev/null 2>&1; then
@@ -1003,12 +1003,13 @@ apply_and_reload_service() {
 
     if ! "$SB_BIN" check -c "$temp" >/dev/null 2>&1; then
         print_warn "检测到规则集兼容性异常，正在降级为内置域名兜底规则重校验..."
-        rm -f "$RULES_DIR"/*.srs 2>/dev/null || true
         if ! _build_standalone_singbox_config "$temp" 0 || ! "$SB_BIN" check -c "$temp" >/dev/null 2>&1; then
             rm -f "$temp"
             print_err "Sing-box 配置校验未通过！"
             return 1
         fi
+        # 仅在降级校验通过（确认确为规则集问题）时再清理损坏的 .srs
+        rm -f "$RULES_DIR"/*.srs 2>/dev/null || true
     fi
 
     chmod 600 "$temp"
@@ -1101,29 +1102,163 @@ check_warp_health() {
     fi
 }
 
-apply_and_test_warp_candidate() {
+PROBE_SB_PID=""
+PROBE_SB_CFG=""
+
+_cleanup_probe_sb() {
+    if [[ -n "${PROBE_SB_PID:-}" ]]; then
+        kill "$PROBE_SB_PID" 2>/dev/null || true
+        wait "$PROBE_SB_PID" 2>/dev/null || true
+        PROBE_SB_PID=""
+    fi
+    if [[ -n "${PROBE_SB_CFG:-}" ]]; then
+        rm -f "$PROBE_SB_CFG" 2>/dev/null || true
+        PROBE_SB_CFG=""
+    fi
+}
+
+# 生成独立的影子探测配置（仅监听临时测试端口，零干扰线上 warp-unlock.service 与日志）
+_build_probe_singbox_config() {
+    local out_file=$1
+    local probe_port=$2
+    local ep_ip=$3
+    local ep_port=$4
+    local warp_stack=$5
+
+    [[ ! -f "$WARP_CONF" ]] && return 1
+
+    local priv_key peer_pub w_v4 w_v6 reserved_json local_addrs_json
+    priv_key=$(jq -r '.private_key' "$WARP_CONF")
+    peer_pub=$(jq -r '.peer_public_key // "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="' "$WARP_CONF")
+    w_v4=$(jq -r '.v4' "$WARP_CONF")
+    w_v6=$(jq -r '.v6 // empty' "$WARP_CONF")
+    reserved_json=$(jq -c '.reserved // [0,0,0]' "$WARP_CONF")
+    if [[ -n "$w_v6" ]]; then
+        local_addrs_json=$(jq -nc --arg v4 "$w_v4" --arg v6 "$w_v6" '[$v4, $v6]')
+    else
+        local_addrs_json=$(jq -nc --arg v4 "$w_v4" '[$v4]')
+    fi
+
+    local dns_servers_json dns_rules_json warp_outbound_json
+    dns_servers_json=$(jq -nc --arg w_strat "$warp_stack" \
+        '[{ tag: "dns_warp", address: "1.1.1.1", strategy: $w_strat, detour: "warp" }]')
+    dns_rules_json='[]'
+
+    if [[ "$warp_stack" == "ipv6_only" ]]; then
+        local v4_only_google_domains
+        v4_only_google_domains=$(get_builtin_ipv4_only_google_domains_json)
+        dns_servers_json=$(echo "$dns_servers_json" | jq -c \
+            '. + [{ tag: "dns_warp_v4", address: "1.1.1.1", strategy: "ipv4_only", detour: "warp" }]')
+        dns_rules_json=$(jq -nc --argjson v4doms "$v4_only_google_domains" \
+            '[{ domain: $v4doms, server: "dns_warp_v4" }]')
+        warp_outbound_json=$(jq -nc \
+            --arg ep_ip "$ep_ip" --argjson ep_port "$ep_port" \
+            --argjson laddrs "$local_addrs_json" --arg priv "$priv_key" \
+            --arg peer "$peer_pub" --argjson reserved "$reserved_json" \
+            '{ type: "wireguard", tag: "warp", server: $ep_ip, server_port: $ep_port, local_address: $laddrs, private_key: $priv, peer_public_key: $peer, reserved: $reserved, mtu: 1280 }')
+    else
+        warp_outbound_json=$(jq -nc \
+            --arg ep_ip "$ep_ip" --argjson ep_port "$ep_port" \
+            --argjson laddrs "$local_addrs_json" --arg priv "$priv_key" \
+            --arg peer "$peer_pub" --argjson reserved "$reserved_json" \
+            --arg w_strat "$warp_stack" \
+            '{ type: "wireguard", tag: "warp", server: $ep_ip, server_port: $ep_port, local_address: $laddrs, private_key: $priv, peer_public_key: $peer, reserved: $reserved, mtu: 1280, domain_strategy: $w_strat }')
+    fi
+
+    jq -n \
+        --argjson port "$probe_port" \
+        --argjson dns_servers "$dns_servers_json" \
+        --argjson dns_rules "$dns_rules_json" \
+        --argjson warp_out "$warp_outbound_json" \
+        '{
+          log: { disabled: true },
+          dns: { servers: $dns_servers, rules: $dns_rules, final: "dns_warp" },
+          inbounds: [{ type: "socks", tag: "probe-in", listen: "127.0.0.1", listen_port: $port }],
+          outbounds: [$warp_out],
+          route: { auto_detect_interface: true, final: "warp" }
+        }' > "$out_file"
+}
+
+# 使用临时独立 Sing-box 实例探测候选入口（不重启线上服务、不污染线上日志）
+_probe_candidate_isolated() {
     local ep_ip=$1
     local ep_port=$2
     local stack=$3
 
-    update_warp_conf_fields '.endpoint_ip = $ip | .endpoint_port = $port | .stack = $st' \
-        --arg ip "$ep_ip" --argjson port "$ep_port" --arg st "$stack"
-    apply_and_reload_service >/dev/null 2>&1 || return 2
+    local probe_port
+    probe_port=$(alloc_free_port 40100)
+    PROBE_SB_CFG=$(mktemp -p "$CONF_DIR" .probe-cfg.XXXXXX.json)
+    chmod 600 "$PROBE_SB_CFG"
+
+    if ! _build_probe_singbox_config "$PROBE_SB_CFG" "$probe_port" "$ep_ip" "$ep_port" "$stack"; then
+        _cleanup_probe_sb
+        return 2
+    fi
+
+    "$SB_BIN" run -c "$PROBE_SB_CFG" >/dev/null 2>&1 &
+    PROBE_SB_PID=$!
     sleep 3
+
+    if ! kill -0 "$PROBE_SB_PID" 2>/dev/null; then
+        _cleanup_probe_sb
+        return 2
+    fi
+
+    local proxy="--socks5-hostname 127.0.0.1:${probe_port}"
     local rc=0
-    check_warp_health 1 || rc=$?
-    if [[ $rc -eq 2 ]]; then
+    probe_google_exit "$proxy" || rc=$?
+    if [[ $rc -eq 2 || ( "$PROBE_WARP" != "on" && "$PROBE_WARP" != "plus" ) ]]; then
         sleep 3
         rc=0
-        check_warp_health 1 || rc=$?
+        probe_google_exit "$proxy" || rc=$?
     fi
+
+    if [[ $rc -eq 2 || ( "$PROBE_WARP" != "on" && "$PROBE_WARP" != "plus" ) ]]; then
+        _cleanup_probe_sb
+        return 2
+    fi
+
+    if [[ $rc -eq 0 && "$stack" != "ipv6_only" ]]; then
+        local ag_code
+        ag_code=$(curl -s -o /dev/null -w "%{http_code}" $proxy -m 8 -A "Mozilla/5.0" "https://antigravity.google" 2>/dev/null)
+        if [[ "$ag_code" == "000" || "$ag_code" == "403" ]]; then
+            PROBE_GEMINI_OK=0
+            rc=1
+        fi
+    fi
+
     if [[ $rc -eq 0 ]]; then
         # 二次快速稳定性复核：过滤 Cloudflare 同出口池在 US/CN 间秒级横跳的半送中 IP
         sleep 1
         rc=0
-        check_warp_health 1 || rc=$?
+        probe_google_exit "$proxy" || rc=$?
+        if [[ $rc -eq 2 || ( "$PROBE_WARP" != "on" && "$PROBE_WARP" != "plus" ) ]]; then
+            rc=2
+        elif [[ $rc -eq 0 && "$stack" != "ipv6_only" ]]; then
+            local ag_code2
+            ag_code2=$(curl -s -o /dev/null -w "%{http_code}" $proxy -m 8 -A "Mozilla/5.0" "https://antigravity.google" 2>/dev/null)
+            if [[ "$ag_code2" == "000" || "$ag_code2" == "403" ]]; then
+                PROBE_GEMINI_OK=0
+                rc=1
+            fi
+        fi
     fi
+
+    _cleanup_probe_sb
     return $rc
+}
+
+# 仅在影子探测通过后，一次性落盘并平滑切换线上 warp-unlock.service
+_commit_verified_warp_candidate() {
+    local ep_ip=$1
+    local ep_port=$2
+    local stack=$3
+    local now_ts
+    now_ts=$(date '+%Y-%m-%d %H:%M:%S')
+    update_warp_conf_fields '.endpoint_ip = $ip | .endpoint_port = $port | .stack = $st | .last_status = "OK" | .last_region = $reg | .last_exit_ip = $eip | .last_check = $ts' \
+        --arg ip "$ep_ip" --argjson port "$ep_port" --arg st "$stack" \
+        --arg reg "$PROBE_REGION" --arg eip "$PROBE_IP" --arg ts "$now_ts"
+    apply_and_reload_service >/dev/null 2>&1
 }
 
 probe_warp_endpoint() {
@@ -1134,24 +1269,26 @@ probe_warp_endpoint() {
 
     # 优先锁定 ipv6_only（已通过 dns_warp_v4 兼容 antigravity.google 等纯 IPv4 域名，彻底杜绝 prefer_ipv6 串台回退到送中 IPv4）
     if [[ $allow_v6 -eq 1 ]]; then
-        print_info "检测入口 ${ep_ip}:${ep_port} (IPv6)..."
+        print_info "影子探测入口 ${ep_ip}:${ep_port} (IPv6)..."
         rc=0
-        apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv6_only" || rc=$?
+        _probe_candidate_isolated "$ep_ip" "$ep_port" "ipv6_only" || rc=$?
         if [[ $rc -eq 0 ]]; then
-            print_info "IPv6 连续稳定性检测通过，已锁定 ipv6_only (纯 IPv4 Google 域名自动走 dns_warp_v4)。"
-            return 0
+            print_info "IPv6 连续稳定性检测通过，平滑切换锁定 ipv6_only (纯 IPv4 Google 域名自动走 dns_warp_v4)..."
+            _commit_verified_warp_candidate "$ep_ip" "$ep_port" "ipv6_only" && return 0
+            return 2
         elif [[ $rc -eq 2 ]]; then
             print_warn "入口 ${ep_ip}:${ep_port} 隧道不可达，跳过。"
             return 2
         fi
     fi
 
-    print_info "检测入口 ${ep_ip}:${ep_port} (IPv4)..."
+    print_info "影子探测入口 ${ep_ip}:${ep_port} (IPv4)..."
     rc=0
-    apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv4_only" || rc=$?
+    _probe_candidate_isolated "$ep_ip" "$ep_port" "ipv4_only" || rc=$?
     if [[ $rc -eq 0 ]]; then
-        print_info "IPv4 连续稳定性检测通过，已锁定 ipv4_only。"
-        return 0
+        print_info "IPv4 连续稳定性检测通过，平滑切换锁定 ipv4_only..."
+        _commit_verified_warp_candidate "$ep_ip" "$ep_port" "ipv4_only" && return 0
+        return 2
     elif [[ $rc -eq 2 ]]; then
         print_warn "入口 ${ep_ip}:${ep_port} 隧道不可达，跳过。"
         return 2
@@ -1169,16 +1306,16 @@ select_best_warp_config() {
     backup_conf=$(cat "$WARP_CONF")
 
     _warp_restore_on_abort() {
-        trap - INT TERM
+        trap - INT TERM HUP
+        _cleanup_probe_sb
         echo ""
         print_warn "检测到中断，正在恢复原 WARP 配置..."
         printf '%s\n' "$backup_conf" > "$WARP_CONF"
         chmod 600 "$WARP_CONF"
-        apply_and_reload_service >/dev/null 2>&1 || true
         release_op_lock
         exit 130
     }
-    trap _warp_restore_on_abort INT TERM
+    trap _warp_restore_on_abort INT TERM HUP
 
     local has_warp_v6=0
     [[ -n "$(jq -r '.v6 // empty' "$WARP_CONF")" ]] && has_warp_v6=1
@@ -1189,7 +1326,7 @@ select_best_warp_config() {
         prc=0
         probe_warp_endpoint "$cur_ep_ip" "$cur_ep_port" "$has_warp_v6" || prc=$?
         if [[ $prc -eq 0 ]]; then
-            trap - INT TERM
+            trap - INT TERM HUP
             return 0
         fi
     fi
@@ -1239,7 +1376,7 @@ select_best_warp_config() {
         prc=0
         probe_warp_endpoint "$ep_ip" "$ep_port" "$has_warp_v6" || prc=$?
         if [[ $prc -eq 0 ]]; then
-            trap - INT TERM
+            trap - INT TERM HUP
             return 0
         fi
     done
@@ -1273,24 +1410,20 @@ select_best_warp_config() {
             prc=0
             probe_warp_endpoint "$ep_ip" "$ep_port" "$new_v6_ok" || prc=$?
             if [[ $prc -eq 0 ]]; then
-                trap - INT TERM
+                trap - INT TERM HUP
                 return 0
             fi
         done
     fi
 
-    local rc=0
-    check_warp_health 1 || rc=$?
-    local backup_status
-    backup_status=$(echo "$backup_conf" | jq -r '.last_status // ""' 2>/dev/null)
-    if [[ $rc -eq 2 || "$backup_status" == "OK" ]]; then
-        printf '%s\n' "$backup_conf" > "$WARP_CONF"
-        chmod 600 "$WARP_CONF"
+    # 全部候选未通过：始终恢复原配置备份（线上服务全程未中断、未被未验证出口污染）
+    printf '%s\n' "$backup_conf" > "$WARP_CONF"
+    chmod 600 "$WARP_CONF"
+    if ! systemctl is-active warp-unlock.service >/dev/null 2>&1; then
+        # 首次部署或服务未启动时，拉起基础配置保证可用
         apply_and_reload_service >/dev/null 2>&1 || true
-        sleep 3
-        check_warp_health 1 >/dev/null 2>&1 || true
     fi
-    trap - INT TERM
+    trap - INT TERM HUP
     return 1
 }
 
@@ -1343,7 +1476,7 @@ persist_self_script() {
         # 通过 bash <(curl ...) 运行时始终同步最新脚本到本地，保证升级即时生效
         local ts tmp_self
         ts=$(date +%s)
-        tmp_self=$(mktemp /tmp/warp-google-self.XXXXXX.sh)
+        tmp_self=$(mktemp -p "$INSTALL_DIR" .warp-google-self.XXXXXX.sh)
         local urls=(
             "https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh?t=${ts}"
             "https://ghfast.top/https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh"
@@ -1667,7 +1800,7 @@ update_self_script() {
     local ts
     ts=$(date +%s)
     local tmp_new
-    tmp_new=$(mktemp /tmp/warp-google-update.XXXXXX.sh)
+    tmp_new=$(mktemp -p "$INSTALL_DIR" .warp-google-update.XXXXXX.sh)
     local urls=(
         "https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh?t=${ts}"
         "https://ghfast.top/https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh"
