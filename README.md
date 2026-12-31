@@ -31,7 +31,9 @@
 
 - **修复受限区短路时 `Gemini可用: 1` 假阳性显示**：`probe_google_exit()` 在 `policies.google.com` / YouTube / `google.cn` 命中受限区提前返回时将 `PROBE_GEMINI_OK` 置为 `skipped`，且 `check_warp_health()` 仅在地区检测通过后才继续探测 `antigravity.google`，避免日志出现 `Google 识别地区: CN | Gemini可用: 1` 的误导；同时收窄 `country-version` 正则匹配范围，避免整页单行 HTML 触发误判。
 - **修复 `exec 8>&- 2>/dev/null` 吞掉终端提示的 Bug**：移除 `acquire_op_lock()` / `release_op_lock()` 中对 `exec` 的 `2>/dev/null` 重定向，避免安装/刷新后整个交互菜单进程的 `stderr` 被永久重定向到 `/dev/null` 导致 `read -p` 提示文字隐身。
-- **检测受限自动刷新 IP、严格复测与安全回滚**：交互菜单选项 `3` 与 `warp-google check` 一旦检出 WARP 出口异常或疑似送中，自动调用 `refresh_warp_ip` 轮换；移除 `probe_warp_endpoint()` 最终切栈后的 `|| true`，必须复测通过才算刷新成功；刷新未找到更优出口时，若原配置原本正常或当前隧道断开则自动回滚原配置，并将重启后首次握手等待微调为 `3s`。
+- **优先严格单栈 `ipv6_only` + 二次稳定性复核**：依托 `dns_warp_v4` 已完整兼容纯 IPv4 域名，选路优先直接锁定 `ipv6_only`（避免 `prefer_ipv6` 在 DNS 竞速或缓存切换时回退到 LAX 送中 IPv4 NAT 池），且每个候选通过后隔 1 秒自动做二次稳定性复核，过滤秒级 US/CN 横跳池。
+- **加速轮换、死端口秒短路与中断回滚**：移除易不通的冷门端口（`1701`/`894`/`854`/`908`），仅保留 `2408`/`500`/`4500`；入口探测返回 `TUNNEL_DOWN` 时立即跳过不再重复测另一协议栈；轮换期间按 `Ctrl+C` 自动回滚原配置；刷新全失败时保留原健康配置。
+- **修复定时巡检重装后停摆（`NEXT: -`）**：将 `warp-unlock-checker.timer` 从 `OnBootSec + OnUnitActiveSec` 改为 `OnCalendar=hourly`（带随机抖动与 `Persistent=true`）并立即重启定时器，彻底避免重装后不重启机器导致每小时自检永不触发。
 - **修复纯 IPv4 宿主机直连 IPv6 字面量刷屏报错**：当检测到宿主机无 IPv6 出口（`VPS_HAS_V6 != "true"`）时，在 Sing-box 路由规则末尾（Google/AI 规则之后、`final: "direct"` 之前）自动追加 `{ "ip_cidr": ["::/0"], "outbound": "block" }`，避免非 Google/AI 的 IPv6 字面量连接（如 Apple CDN `2620:149::/32`）持续向 `sing-box.log` 写入 `connect: network is unreachable`。
 - **修复 `ipv6_only` 模式下纯 IPv4 Google 域名不可用与 `empty result` 报错**：当回退锁定 `ipv6_only` 时，自动新增 `dns_warp_v4`（`strategy: ipv4_only`，经 WARP 出站）专供无 AAAA 记录的域名（`antigravity.google`、`android.clients.google.com`、`www.googleadservices.com`、`cm.g.doubleclick.net`、`beacons4.gvt2.com`），其余 Google / Gemini / AI 域名仍严格锁定 IPv6，零串台风险。
 - **新增脚本原地更新与防缓存落盘**：新增交互菜单选项 `7` 与 `warp-google update` 子命令（带防缓存时间戳、首行与 `bash -n` 校验、原子覆盖并自动重启菜单）；同步加固首次安装 `persist_self_script()` 的防缓存与校验逻辑。

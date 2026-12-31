@@ -564,10 +564,8 @@ get_warp_endpoint_candidates() {
             "188.114.96.1|2408"
             "188.114.97.1|500"
             "188.114.98.1|4500"
-            "188.114.99.1|854"
-            "162.159.192.6|1701"
-            "162.159.193.5|894"
-            "188.114.96.5|908"
+            "162.159.192.1|500"
+            "188.114.96.1|4500"
         )
     fi
     if [[ "$VPS_HAS_V6" == "true" ]]; then
@@ -1115,7 +1113,13 @@ apply_and_test_warp_candidate() {
     local rc=0
     check_warp_health 1 || rc=$?
     if [[ $rc -eq 2 ]]; then
-        sleep 4
+        sleep 3
+        rc=0
+        check_warp_health 1 || rc=$?
+    fi
+    if [[ $rc -eq 0 ]]; then
+        # 二次快速稳定性复核：过滤 Cloudflare 同出口池在 US/CN 间秒级横跳的半送中 IP
+        sleep 1
         rc=0
         check_warp_health 1 || rc=$?
     fi
@@ -1126,43 +1130,31 @@ probe_warp_endpoint() {
     local ep_ip=$1
     local ep_port=$2
     local allow_v6=${3:-1}
-    local v4_ok=0 v6_ok=0
+    local rc=0
 
-    print_info "检测入口 ${ep_ip}:${ep_port} (IPv4)..."
-    if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv4_only"; then
-        v4_ok=1
-    fi
-
-    if [[ $allow_v6 -eq 0 && $v4_ok -eq 1 ]]; then
-        print_info "IPv4 检测通过，已锁定 ipv4_only。"
-        return 0
-    fi
-
+    # 优先锁定 ipv6_only（已通过 dns_warp_v4 兼容 antigravity.google 等纯 IPv4 域名，彻底杜绝 prefer_ipv6 串台回退到送中 IPv4）
     if [[ $allow_v6 -eq 1 ]]; then
         print_info "检测入口 ${ep_ip}:${ep_port} (IPv6)..."
-        if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv6_only"; then
-            v6_ok=1
+        rc=0
+        apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv6_only" || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            print_info "IPv6 连续稳定性检测通过，已锁定 ipv6_only (纯 IPv4 Google 域名自动走 dns_warp_v4)。"
+            return 0
+        elif [[ $rc -eq 2 ]]; then
+            print_warn "入口 ${ep_ip}:${ep_port} 隧道不可达，跳过。"
+            return 2
         fi
     fi
 
-    if [[ $v4_ok -eq 1 && $v6_ok -eq 1 ]]; then
-        print_info "IPv4 与 IPv6 均未送中，锁定 prefer_ipv6 (兼顾全栈与 antigravity.google)..."
-        if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "prefer_ipv6" >/dev/null 2>&1; then
-            return 0
-        fi
-        print_warn "锁定 prefer_ipv6 后复测异常，尝试回退 ipv4_only..."
-        if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv4_only" >/dev/null 2>&1; then
-            return 0
-        fi
-        return 1
-    elif [[ $v4_ok -eq 1 ]]; then
-        print_info "仅 IPv4 未送中，锁定 ipv4_only..."
-        if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv4_only" >/dev/null 2>&1; then
-            return 0
-        fi
-        return 1
-    elif [[ $v6_ok -eq 1 ]]; then
-        return 10
+    print_info "检测入口 ${ep_ip}:${ep_port} (IPv4)..."
+    rc=0
+    apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv4_only" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        print_info "IPv4 连续稳定性检测通过，已锁定 ipv4_only。"
+        return 0
+    elif [[ $rc -eq 2 ]]; then
+        print_warn "入口 ${ep_ip}:${ep_port} 隧道不可达，跳过。"
+        return 2
     fi
     return 1
 }
@@ -1176,20 +1168,29 @@ select_best_warp_config() {
     local backup_conf
     backup_conf=$(cat "$WARP_CONF")
 
+    _warp_restore_on_abort() {
+        trap - INT TERM
+        echo ""
+        print_warn "检测到中断，正在恢复原 WARP 配置..."
+        printf '%s\n' "$backup_conf" > "$WARP_CONF"
+        chmod 600 "$WARP_CONF"
+        apply_and_reload_service >/dev/null 2>&1 || true
+        release_op_lock
+        exit 130
+    }
+    trap _warp_restore_on_abort INT TERM
+
     local has_warp_v6=0
     [[ -n "$(jq -r '.v6 // empty' "$WARP_CONF")" ]] && has_warp_v6=1
 
-    local fallback_v6_ep=""
     local prc=0
 
     if [[ $force_rotate -eq 0 ]]; then
         prc=0
         probe_warp_endpoint "$cur_ep_ip" "$cur_ep_port" "$has_warp_v6" || prc=$?
         if [[ $prc -eq 0 ]]; then
+            trap - INT TERM
             return 0
-        elif [[ $prc -eq 10 ]]; then
-            fallback_v6_ep="${cur_ep_ip}|${cur_ep_port}"
-            print_warn "该入口 IPv6 正常但 IPv4 送中，继续寻找双栈均干净的入口..."
         fi
     fi
 
@@ -1238,20 +1239,10 @@ select_best_warp_config() {
         prc=0
         probe_warp_endpoint "$ep_ip" "$ep_port" "$has_warp_v6" || prc=$?
         if [[ $prc -eq 0 ]]; then
+            trap - INT TERM
             return 0
-        elif [[ $prc -eq 10 && -z "$fallback_v6_ep" ]]; then
-            fallback_v6_ep="${ep_ip}|${ep_port}"
         fi
     done
-
-    if [[ -n "$fallback_v6_ep" ]]; then
-        ep_ip="${fallback_v6_ep%|*}"
-        ep_port="${fallback_v6_ep#*|}"
-        print_warn "未找到干净 IPv4 入口，已回退锁定纯 IPv6 干净出口 (${ep_ip}:${ep_port})。"
-        if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv6_only"; then
-            return 0
-        fi
-    fi
 
     print_info "尝试重新注册 Cloudflare WARP 设备凭证以获取新出口..."
     local new_acct
@@ -1271,7 +1262,6 @@ select_best_warp_config() {
 
         local new_v6_ok=0
         [[ -n "$np_v6" ]] && new_v6_ok=1
-        local new_fallback_v6=""
 
         local retry_ep=0
         for cand in "${cand_list[@]}"; do
@@ -1283,19 +1273,10 @@ select_best_warp_config() {
             prc=0
             probe_warp_endpoint "$ep_ip" "$ep_port" "$new_v6_ok" || prc=$?
             if [[ $prc -eq 0 ]]; then
+                trap - INT TERM
                 return 0
-            elif [[ $prc -eq 10 && -z "$new_fallback_v6" ]]; then
-                new_fallback_v6="${ep_ip}|${ep_port}"
             fi
         done
-
-        if [[ -n "$new_fallback_v6" ]]; then
-            ep_ip="${new_fallback_v6%|*}"
-            ep_port="${new_fallback_v6#*|}"
-            if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv6_only"; then
-                return 0
-            fi
-        fi
     fi
 
     local rc=0
@@ -1309,6 +1290,7 @@ select_best_warp_config() {
         sleep 3
         check_warp_health 1 >/dev/null 2>&1 || true
     fi
+    trap - INT TERM
     return 1
 }
 
@@ -1328,8 +1310,7 @@ EOF
 Description=Hourly WARP Google/AI Health Check
 
 [Timer]
-OnBootSec=3min
-OnUnitActiveSec=1h
+OnCalendar=hourly
 RandomizedDelaySec=120
 Persistent=true
 
@@ -1339,6 +1320,7 @@ EOF
 
     systemctl daemon-reload
     systemctl enable --now warp-unlock-checker.timer >/dev/null 2>&1
+    systemctl restart warp-unlock-checker.timer >/dev/null 2>&1 || true
     update_warp_conf_fields ".auto_check = true"
 }
 
