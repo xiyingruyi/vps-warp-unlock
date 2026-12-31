@@ -1111,7 +1111,7 @@ apply_and_test_warp_candidate() {
     update_warp_conf_fields '.endpoint_ip = $ip | .endpoint_port = $port | .stack = $st' \
         --arg ip "$ep_ip" --argjson port "$ep_port" --arg st "$stack"
     apply_and_reload_service >/dev/null 2>&1 || return 2
-    sleep 2
+    sleep 3
     local rc=0
     check_warp_health 1 || rc=$?
     if [[ $rc -eq 2 ]]; then
@@ -1300,11 +1300,13 @@ select_best_warp_config() {
 
     local rc=0
     check_warp_health 1 || rc=$?
-    if [[ $rc -eq 2 ]]; then
+    local backup_status
+    backup_status=$(echo "$backup_conf" | jq -r '.last_status // ""' 2>/dev/null)
+    if [[ $rc -eq 2 || "$backup_status" == "OK" ]]; then
         printf '%s\n' "$backup_conf" > "$WARP_CONF"
         chmod 600 "$WARP_CONF"
         apply_and_reload_service >/dev/null 2>&1 || true
-        sleep 4
+        sleep 3
         check_warp_health 1 >/dev/null 2>&1 || true
     fi
     return 1
@@ -1357,22 +1359,25 @@ persist_self_script() {
         cp -f "$self_path" "$SCRIPT_INSTALLED"
     elif [[ "$self_path" != "$SCRIPT_INSTALLED" ]]; then
         # 通过 bash <(curl ...) 运行时始终同步最新脚本到本地，保证升级即时生效
-        local tmp_self
+        local ts tmp_self
+        ts=$(date +%s)
         tmp_self=$(mktemp /tmp/warp-google-self.XXXXXX.sh)
         local urls=(
-            "https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh"
+            "https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh?t=${ts}"
             "https://ghfast.top/https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh"
         )
         for u in "${urls[@]}"; do
-            if curl -fsSL -m 15 -o "$tmp_self" "$u" 2>/dev/null && bash -n "$tmp_self" >/dev/null 2>&1; then
-                mv -f "$tmp_self" "$SCRIPT_INSTALLED"
-                break
+            if curl -fsSL -H "Cache-Control: no-cache" -m 15 -o "$tmp_self" "$u" 2>/dev/null; then
+                if head -n 1 "$tmp_self" | grep -q '^#!/usr/bin/env bash' && bash -n "$tmp_self" >/dev/null 2>&1; then
+                    mv -f "$tmp_self" "$SCRIPT_INSTALLED"
+                    break
+                fi
             fi
         done
         rm -f "$tmp_self"
     fi
     if [[ -f "$SCRIPT_INSTALLED" ]]; then
-        chmod +x "$SCRIPT_INSTALLED"
+        chmod 755 "$SCRIPT_INSTALLED"
         ln -sf "$SCRIPT_INSTALLED" "$BIN_LINK"
     fi
 }
@@ -1709,7 +1714,7 @@ update_self_script() {
         return 0
     fi
 
-    chmod 711 "$tmp_new"
+    chmod 755 "$tmp_new"
     mv -f "$tmp_new" "$SCRIPT_INSTALLED"
     ln -sf "$SCRIPT_INSTALLED" "$BIN_LINK"
     SCRIPT_UPDATED=1
