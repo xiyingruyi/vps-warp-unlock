@@ -1300,8 +1300,8 @@ persist_self_script() {
         local tmp_self
         tmp_self=$(mktemp /tmp/warp-google-self.XXXXXX.sh)
         local urls=(
-            "https://raw.githubusercontent.com/xiyingruyi/warp-google-unlock/main/warp-google.sh"
-            "https://ghfast.top/https://raw.githubusercontent.com/xiyingruyi/warp-google-unlock/main/warp-google.sh"
+            "https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh"
+            "https://ghfast.top/https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh"
         )
         for u in "${urls[@]}"; do
             if curl -fsSL -m 15 -o "$tmp_self" "$u" 2>/dev/null && bash -n "$tmp_self" >/dev/null 2>&1; then

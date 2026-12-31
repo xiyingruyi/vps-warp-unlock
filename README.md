@@ -3,7 +3,7 @@
 [![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu%20%7C%20CentOS-orange.svg)]()
 [![Cloudflare WARP](https://img.shields.io/badge/Cloudflare-WARP-f38020.svg)]()
 
-> 基于 [vps8899/warp-google-unlock](https://github.com/vps8899/warp-google-unlock) 复刻维护。
+> 来源：[vps8899/warp-google-unlock](https://github.com/vps8899/warp-google-unlock)（Agent 复刻，仅自用）。
 
 基于 **Sing-box 用户态 WireGuard + Split DNS + 本地 `.srs` 规则集** 打造的独立版 Google / AI 解锁工具，彻底替代旧版 `dnsmasq + ipset + iptables` 方案，解决重启断网、DNS 锁死、双栈串台以及 `policies.google.com` 隐性送中问题。
 
@@ -39,7 +39,7 @@
 在 Linux VPS（Debian / Ubuntu / CentOS / AlmaLinux / Rocky）中以 `root` 运行：
 
 ```bash
-bash <(curl -sL https://raw.githubusercontent.com/xiyingruyi/warp-google-unlock/main/warp-google.sh)
+bash <(curl -sL https://raw.githubusercontent.com/xiyingruyi/vps-warp-unlock/main/warp-google.sh)
 ```
 
 安装后可在任意终端直接输入快捷命令重新打开管理面板：
