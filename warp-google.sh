@@ -624,6 +624,7 @@ probe_google_exit() {
     case "$policy_region" in
         CN|HK|MO|RU|BY|IR|KP|SY|CU)
             PROBE_REGION="$policy_region"
+            PROBE_GEMINI_OK="skipped"
             return 1
             ;;
     esac
@@ -637,6 +638,7 @@ probe_google_exit() {
     case "$yt_region" in
         CN|HK|MO|RU|BY|IR|KP|SY|CU)
             PROBE_REGION="$yt_region"
+            PROBE_GEMINI_OK="skipped"
             return 1
             ;;
     esac
@@ -645,6 +647,7 @@ probe_google_exit() {
     g_hdr=$(curl -sI $proxy_opt -m 8 -A "$ua" "https://www.google.com/" 2>/dev/null)
     if echo "$g_hdr" | grep -qiE "google\.cn|sorry/index"; then
         PROBE_REGION="CN"
+        PROBE_GEMINI_OK="skipped"
         return 1
     fi
 
@@ -678,7 +681,7 @@ probe_google_exit() {
             CN|HK|MO|RU|BY|IR|KP|SY|CU) blocked=1 ;;
         esac
     done
-    [[ $PROBE_GEMINI_OK -eq 0 ]] && blocked=1
+    [[ "$PROBE_GEMINI_OK" == "0" ]] && blocked=1
 
     [[ $blocked -eq 0 ]] && return 0 || return 1
 }
@@ -875,6 +878,10 @@ _build_standalone_singbox_config() {
             ]')
     fi
 
+    if [[ "$VPS_HAS_V6" != "true" ]]; then
+        route_rules_json=$(echo "$route_rules_json" | jq -c '. + [{ ip_cidr: ["::/0"], outbound: "block" }]')
+    fi
+
     jq -n \
         --argjson inbounds "$inbounds_json" \
         --arg d_strat "$direct_strategy" \
@@ -1022,7 +1029,7 @@ check_warp_health() {
 
     local cur_stack
     cur_stack=$(jq -r '.stack // "ipv4_only"' "$WARP_CONF" 2>/dev/null)
-    if [[ "$cur_stack" != "ipv6_only" ]]; then
+    if [[ $rc -eq 0 && "$cur_stack" != "ipv6_only" ]]; then
         local ag_code
         ag_code=$(curl -s -o /dev/null -w "%{http_code}" $proxy -m 8 -A "Mozilla/5.0" "https://antigravity.google" 2>/dev/null)
         if [[ "$ag_code" == "000" || "$ag_code" == "403" ]]; then
@@ -1293,8 +1300,8 @@ persist_self_script() {
         local tmp_self
         tmp_self=$(mktemp /tmp/warp-google-self.XXXXXX.sh)
         local urls=(
-            "https://raw.githubusercontent.com/vps8899/warp-google-unlock/main/warp-google.sh"
-            "https://ghfast.top/https://raw.githubusercontent.com/vps8899/warp-google-unlock/main/warp-google.sh"
+            "https://raw.githubusercontent.com/xiyingruyi/warp-google-unlock/main/warp-google.sh"
+            "https://ghfast.top/https://raw.githubusercontent.com/xiyingruyi/warp-google-unlock/main/warp-google.sh"
         )
         for u in "${urls[@]}"; do
             if curl -fsSL -m 15 -o "$tmp_self" "$u" 2>/dev/null && bash -n "$tmp_self" >/dev/null 2>&1; then

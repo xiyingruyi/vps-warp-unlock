@@ -3,6 +3,8 @@
 [![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu%20%7C%20CentOS-orange.svg)]()
 [![Cloudflare WARP](https://img.shields.io/badge/Cloudflare-WARP-f38020.svg)]()
 
+> 基于 [vps8899/warp-google-unlock](https://github.com/vps8899/warp-google-unlock) 复刻维护。
+
 基于 **Sing-box 用户态 WireGuard + Split DNS + 本地 `.srs` 规则集** 打造的独立版 Google / AI 解锁工具，彻底替代旧版 `dnsmasq + ipset + iptables` 方案，解决重启断网、DNS 锁死、双栈串台以及 `policies.google.com` 隐性送中问题。
 
 仅对 **Google 全家桶、Play 商店、YouTube、Gemini、Antigravity（可选 ChatGPT / Claude）** 定向走 WARP 出口，其余流量 100% 走 VPS 原生直连。
@@ -25,12 +27,19 @@
 
 ---
 
+## 🔧 相对上游的修复
+
+- **修复受限区短路时 `Gemini可用: 1` 假阳性显示**：`probe_google_exit()` 在 `policies.google.com` / YouTube / `google.cn` 命中受限区提前返回时将 `PROBE_GEMINI_OK` 置为 `skipped`，且 `check_warp_health()` 仅在地区检测通过后才继续探测 `antigravity.google`，避免日志出现 `Google 识别地区: CN | Gemini可用: 1` 的误导。
+- **修复纯 IPv4 宿主机直连 IPv6 字面量刷屏报错**：当检测到宿主机无 IPv6 出口（`VPS_HAS_V6 != "true"`）时，在 Sing-box 路由规则末尾（Google/AI 规则之后、`final: "direct"` 之前）自动追加 `{ "ip_cidr": ["::/0"], "outbound": "block" }`，避免非 Google/AI 的 IPv6 字面量连接（如 Apple CDN `2620:149::/32`）持续向 `sing-box.log` 写入 `connect: network is unreachable`。
+
+---
+
 ## 📥 一键安装与使用
 
 在 Linux VPS（Debian / Ubuntu / CentOS / AlmaLinux / Rocky）中以 `root` 运行：
 
 ```bash
-bash <(curl -sL https://raw.githubusercontent.com/vps8899/warp-google-unlock/main/warp-google.sh)
+bash <(curl -sL https://raw.githubusercontent.com/xiyingruyi/warp-google-unlock/main/warp-google.sh)
 ```
 
 安装后可在任意终端直接输入快捷命令重新打开管理面板：
