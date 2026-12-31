@@ -407,6 +407,19 @@ get_builtin_ai_extra_domains_json() {
 EOF
 }
 
+# 仅存在 IPv4 (A) 记录、无 IPv6 (AAAA) 记录的 Google 域名（在 ipv6_only 模式下单独走 dns_warp_v4 避免解析为空）
+get_builtin_ipv4_only_google_domains_json() {
+    cat <<'EOF'
+[
+  "antigravity.google",
+  "android.clients.google.com",
+  "www.googleadservices.com",
+  "cm.g.doubleclick.net",
+  "beacons4.gvt2.com"
+]
+EOF
+}
+
 is_valid_srs_file() {
     local file=$1
     [[ ! -s "$file" ]] && return 1
@@ -882,17 +895,70 @@ _build_standalone_singbox_config() {
         route_rules_json=$(echo "$route_rules_json" | jq -c '. + [{ ip_cidr: ["::/0"], outbound: "block" }]')
     fi
 
+    local dns_servers_json warp_outbound_json
+    dns_servers_json=$(jq -nc \
+        --arg d_strat "$direct_strategy" \
+        --arg w_strat "$warp_stack" \
+        '[
+          { tag: "dns_direct", address: "local", strategy: $d_strat, detour: "direct" },
+          { tag: "dns_warp", address: "1.1.1.1", strategy: $w_strat, detour: "warp" }
+        ]')
+
+    if [[ "$warp_stack" == "ipv6_only" ]]; then
+        local v4_only_google_domains
+        v4_only_google_domains=$(get_builtin_ipv4_only_google_domains_json)
+        dns_servers_json=$(echo "$dns_servers_json" | jq -c \
+            '. + [{ tag: "dns_warp_v4", address: "1.1.1.1", strategy: "ipv4_only", detour: "warp" }]')
+        dns_rules_json=$(echo "$dns_rules_json" | jq -c \
+            --argjson v4doms "$v4_only_google_domains" \
+            '[.[0], { domain: $v4doms, server: "dns_warp_v4" }] + .[1:]')
+        warp_outbound_json=$(jq -nc \
+            --arg ep_ip "$ep_ip" \
+            --argjson ep_port "$ep_port" \
+            --argjson laddrs "$local_addrs_json" \
+            --arg priv "$priv_key" \
+            --arg peer "$peer_pub" \
+            --argjson reserved "$reserved_json" \
+            '{
+              type: "wireguard",
+              tag: "warp",
+              server: $ep_ip,
+              server_port: $ep_port,
+              local_address: $laddrs,
+              private_key: $priv,
+              peer_public_key: $peer,
+              reserved: $reserved,
+              mtu: 1280
+            }')
+    else
+        warp_outbound_json=$(jq -nc \
+            --arg ep_ip "$ep_ip" \
+            --argjson ep_port "$ep_port" \
+            --argjson laddrs "$local_addrs_json" \
+            --arg priv "$priv_key" \
+            --arg peer "$peer_pub" \
+            --argjson reserved "$reserved_json" \
+            --arg w_strat "$warp_stack" \
+            '{
+              type: "wireguard",
+              tag: "warp",
+              server: $ep_ip,
+              server_port: $ep_port,
+              local_address: $laddrs,
+              private_key: $priv,
+              peer_public_key: $peer,
+              reserved: $reserved,
+              mtu: 1280,
+              domain_strategy: $w_strat
+            }')
+    fi
+
     jq -n \
         --argjson inbounds "$inbounds_json" \
         --arg d_strat "$direct_strategy" \
-        --arg w_strat "$warp_stack" \
-        --arg ep_ip "$ep_ip" \
-        --argjson ep_port "$ep_port" \
-        --argjson laddrs "$local_addrs_json" \
-        --arg priv "$priv_key" \
-        --arg peer "$peer_pub" \
-        --argjson reserved "$reserved_json" \
+        --argjson dns_servers "$dns_servers_json" \
         --argjson dns_rules "$dns_rules_json" \
+        --argjson warp_out "$warp_outbound_json" \
         --argjson route_sets "$rule_sets_json" \
         --argjson route_rules "$route_rules_json" \
         --arg sb_log "$SB_LOG" \
@@ -904,28 +970,14 @@ _build_standalone_singbox_config() {
             timestamp: true
           },
           dns: {
-            servers: [
-              { tag: "dns_direct", address: "local", strategy: $d_strat, detour: "direct" },
-              { tag: "dns_warp", address: "1.1.1.1", strategy: $w_strat, detour: "warp" }
-            ],
+            servers: $dns_servers,
             rules: $dns_rules,
             final: "dns_direct"
           },
           inbounds: $inbounds,
           outbounds: [
             { type: "direct", tag: "direct", domain_strategy: $d_strat },
-            {
-              type: "wireguard",
-              tag: "warp",
-              server: $ep_ip,
-              server_port: $ep_port,
-              local_address: $laddrs,
-              private_key: $priv,
-              peer_public_key: $peer,
-              reserved: $reserved,
-              mtu: 1280,
-              domain_strategy: $w_strat
-            },
+            $warp_out,
             { type: "dns", tag: "dns-out" },
             { type: "block", tag: "block" }
           ],
