@@ -407,17 +407,20 @@ get_builtin_ai_extra_domains_json() {
 EOF
 }
 
-# 仅存在 IPv4 (A) 记录、无 IPv6 (AAAA) 记录的 Google 域名（在 ipv6_only 模式下单独走 dns_warp_v4 避免解析为空）
-get_builtin_ipv4_only_google_domains_json() {
-    cat <<'EOF'
-[
-  "antigravity.google",
-  "android.clients.google.com",
-  "www.googleadservices.com",
-  "cm.g.doubleclick.net",
-  "beacons4.gvt2.com"
-]
-EOF
+# 仅存在 IPv4 (A) 记录、无 IPv6 (AAAA) 记录的分流域名（在 ipv6_only 模式下单独走 dns_warp_v4 避免解析为空）
+# 精确匹配，有 AAAA 的子域名 (如 api.openai.com) 仍走 IPv6；AI 域名仅在启用 AI 分流时加入
+get_builtin_ipv4_only_domains_json() {
+    local include_ai=$1
+    local domains=(
+        antigravity.google
+        www.antigravity.google
+        android.clients.google.com
+        www.googleadservices.com
+        cm.g.doubleclick.net
+        beacons4.gvt2.com
+    )
+    [[ "$include_ai" == "true" ]] && domains+=(openai.com)
+    printf '%s\n' "${domains[@]}" | jq -Rnc '[inputs]'
 }
 
 is_valid_srs_file() {
@@ -903,12 +906,12 @@ _build_standalone_singbox_config() {
         ]')
 
     if [[ "$warp_stack" == "ipv6_only" ]]; then
-        local v4_only_google_domains
-        v4_only_google_domains=$(get_builtin_ipv4_only_google_domains_json)
+        local v4_only_domains
+        v4_only_domains=$(get_builtin_ipv4_only_domains_json "$include_ai")
         dns_servers_json=$(echo "$dns_servers_json" | jq -c \
             '. + [{ tag: "dns_warp_v4", address: "1.1.1.1", strategy: "ipv4_only", detour: "warp" }]')
         dns_rules_json=$(echo "$dns_rules_json" | jq -c \
-            --argjson v4doms "$v4_only_google_domains" \
+            --argjson v4doms "$v4_only_domains" \
             '[.[0], { domain: $v4doms, server: "dns_warp_v4" }] + .[1:]')
         warp_outbound_json=$(jq -nc \
             --arg ep_ip "$ep_ip" \
@@ -1145,11 +1148,12 @@ _build_probe_singbox_config() {
     dns_rules_json='[]'
 
     if [[ "$warp_stack" == "ipv6_only" ]]; then
-        local v4_only_google_domains
-        v4_only_google_domains=$(get_builtin_ipv4_only_google_domains_json)
+        local include_ai v4_only_domains
+        include_ai=$(jq -r '.include_ai // false' "$WARP_CONF")
+        v4_only_domains=$(get_builtin_ipv4_only_domains_json "$include_ai")
         dns_servers_json=$(echo "$dns_servers_json" | jq -c \
             '. + [{ tag: "dns_warp_v4", address: "1.1.1.1", strategy: "ipv4_only", detour: "warp" }]')
-        dns_rules_json=$(jq -nc --argjson v4doms "$v4_only_google_domains" \
+        dns_rules_json=$(jq -nc --argjson v4doms "$v4_only_domains" \
             '[{ domain: $v4doms, server: "dns_warp_v4" }]')
         warp_outbound_json=$(jq -nc \
             --arg ep_ip "$ep_ip" --argjson ep_port "$ep_port" \
@@ -1195,7 +1199,8 @@ _probe_candidate_isolated() {
         return 2
     fi
 
-    "$SB_BIN" run -c "$PROBE_SB_CFG" >/dev/null 2>&1 &
+    # 关闭操作锁 fd (8: 手动操作 / 9: 定时巡检)，避免临时进程残留时一直占锁
+    "$SB_BIN" run -c "$PROBE_SB_CFG" >/dev/null 2>&1 8>&- 9>&- &
     PROBE_SB_PID=$!
     sleep 3
 
@@ -1248,17 +1253,55 @@ _probe_candidate_isolated() {
     return $rc
 }
 
-# 仅在影子探测通过后，一次性落盘并平滑切换线上 warp-unlock.service
+# 回滚目标 (优选开始时的 warp.json)；线上 warp-unlock.service 与它不一致时 WARP_LIVE_STALE=1
+WARP_BACKUP_CONF=""
+WARP_LIVE_STALE=0
+
+_write_warp_conf() {
+    printf '%s\n' "$1" > "$WARP_CONF"
+    chmod 600 "$WARP_CONF"
+}
+
+# 恢复 warp.json 备份；线上服务已偏离备份时一并重载
+_rollback_warp_config() {
+    _write_warp_conf "$WARP_BACKUP_CONF"
+    [[ $WARP_LIVE_STALE -eq 1 ]] || return 0
+    apply_and_reload_service >/dev/null 2>&1 || print_err "按原配置重载 warp-unlock 服务失败，请执行 warp-google logs 排查。"
+    WARP_LIVE_STALE=0
+}
+
+# 影子探测通过后切换线上 warp-unlock.service，并以线上服务的实测结果为准；
+# 复核失败立即回滚，避免线上停留在未通过的出口上
 _commit_verified_warp_candidate() {
     local ep_ip=$1
     local ep_port=$2
     local stack=$3
-    local now_ts
-    now_ts=$(date '+%Y-%m-%d %H:%M:%S')
-    update_warp_conf_fields '.endpoint_ip = $ip | .endpoint_port = $port | .stack = $st | .last_status = "OK" | .last_region = $reg | .last_exit_ip = $eip | .last_check = $ts' \
-        --arg ip "$ep_ip" --argjson port "$ep_port" --arg st "$stack" \
-        --arg reg "$PROBE_REGION" --arg eip "$PROBE_IP" --arg ts "$now_ts"
-    apply_and_reload_service >/dev/null 2>&1
+    local pre_commit_conf
+    pre_commit_conf=$(cat "$WARP_CONF")
+
+    update_warp_conf_fields '.endpoint_ip = $ip | .endpoint_port = $port | .stack = $st' \
+        --arg ip "$ep_ip" --argjson port "$ep_port" --arg st "$stack" || return 1
+    WARP_LIVE_STALE=1
+    if apply_and_reload_service >/dev/null 2>&1; then
+        sleep 3
+        local rc=0
+        check_warp_health 1 || rc=$?
+        if [[ $rc -eq 2 ]]; then
+            sleep 3
+            rc=0
+            check_warp_health 1 || rc=$?
+        fi
+        if [[ $rc -eq 0 ]]; then
+            WARP_LIVE_STALE=0
+            return 0
+        fi
+    fi
+
+    print_warn "线上服务复核未通过，回滚到原配置..."
+    _rollback_warp_config
+    # 保留本轮凭证 (可能是刚重新注册的设备) 供后续候选继续探测
+    _write_warp_conf "$pre_commit_conf"
+    return 1
 }
 
 probe_warp_endpoint() {
@@ -1302,16 +1345,14 @@ select_best_warp_config() {
     cur_ep_ip=$(jq -r '.endpoint_ip // "162.159.192.1"' "$WARP_CONF")
     cur_ep_port=$(jq -r '.endpoint_port // 2408' "$WARP_CONF")
 
-    local backup_conf
-    backup_conf=$(cat "$WARP_CONF")
+    WARP_BACKUP_CONF=$(cat "$WARP_CONF")
 
     _warp_restore_on_abort() {
         trap - INT TERM HUP
         _cleanup_probe_sb
         echo ""
         print_warn "检测到中断，正在恢复原 WARP 配置..."
-        printf '%s\n' "$backup_conf" > "$WARP_CONF"
-        chmod 600 "$WARP_CONF"
+        _rollback_warp_config
         release_op_lock
         exit 130
     }
@@ -1416,9 +1457,8 @@ select_best_warp_config() {
         done
     fi
 
-    # 全部候选未通过：始终恢复原配置备份（线上服务全程未中断、未被未验证出口污染）
-    printf '%s\n' "$backup_conf" > "$WARP_CONF"
-    chmod 600 "$WARP_CONF"
+    # 全部候选未通过：恢复原配置备份，线上若偏离备份 (如重装改了模式) 同步重载
+    _rollback_warp_config
     if ! systemctl is-active warp-unlock.service >/dev/null 2>&1; then
         # 首次部署或服务未启动时，拉起基础配置保证可用
         apply_and_reload_service >/dev/null 2>&1 || true
@@ -1617,10 +1657,12 @@ setup_and_enable_warp() {
     fi
 
     print_info "正在优选未送中且同时支持 Gemini 与 Antigravity 的 WARP 出口..."
+    # 运行中的服务尚未应用本次写入的 mode/include_ai/端口，优选失败或中断回滚时须重载
+    systemctl is-active warp-unlock.service >/dev/null 2>&1 && WARP_LIVE_STALE=1
     if select_best_warp_config 0; then
         print_ok "WARP 部署并验证通过！"
     else
-        print_warn "已保留连通配置，当前机房 WARP 入口暂未找到更干净出口，后台每小时会自动继续优选。"
+        print_warn "当前机房 WARP 入口暂未找到通过验证的出口，已按本次设置保留原入口，后台每小时会自动继续优选。"
     fi
 
     systemctl enable warp-unlock.service >/dev/null 2>&1
