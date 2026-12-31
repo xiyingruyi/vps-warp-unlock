@@ -1272,6 +1272,7 @@ _rollback_warp_config() {
 
 # 影子探测通过后切换线上 warp-unlock.service，并以线上服务的实测结果为准；
 # 复核失败立即回滚，避免线上停留在未通过的出口上
+# 返回: 0 通过 | 1 出口受限/送中 | 2 配置写入、服务重载失败或隧道不可达
 _commit_verified_warp_candidate() {
     local ep_ip=$1
     local ep_port=$2
@@ -1279,21 +1280,23 @@ _commit_verified_warp_candidate() {
     local pre_commit_conf
     pre_commit_conf=$(cat "$WARP_CONF")
 
-    update_warp_conf_fields '.endpoint_ip = $ip | .endpoint_port = $port | .stack = $st' \
-        --arg ip "$ep_ip" --argjson port "$ep_port" --arg st "$stack" || return 1
-    WARP_LIVE_STALE=1
-    if apply_and_reload_service >/dev/null 2>&1; then
-        sleep 3
-        local rc=0
-        check_warp_health 1 || rc=$?
-        if [[ $rc -eq 2 ]]; then
+    local rc=2
+    if update_warp_conf_fields '.endpoint_ip = $ip | .endpoint_port = $port | .stack = $st' \
+        --arg ip "$ep_ip" --argjson port "$ep_port" --arg st "$stack"; then
+        WARP_LIVE_STALE=1
+        if apply_and_reload_service >/dev/null 2>&1; then
             sleep 3
             rc=0
             check_warp_health 1 || rc=$?
-        fi
-        if [[ $rc -eq 0 ]]; then
-            WARP_LIVE_STALE=0
-            return 0
+            if [[ $rc -eq 2 ]]; then
+                sleep 3
+                rc=0
+                check_warp_health 1 || rc=$?
+            fi
+            if [[ $rc -eq 0 ]]; then
+                WARP_LIVE_STALE=0
+                return 0
+            fi
         fi
     fi
 
@@ -1301,7 +1304,7 @@ _commit_verified_warp_candidate() {
     _rollback_warp_config
     # 保留本轮凭证 (可能是刚重新注册的设备) 供后续候选继续探测
     _write_warp_conf "$pre_commit_conf"
-    return 1
+    return $rc
 }
 
 probe_warp_endpoint() {
@@ -1317,8 +1320,10 @@ probe_warp_endpoint() {
         _probe_candidate_isolated "$ep_ip" "$ep_port" "ipv6_only" || rc=$?
         if [[ $rc -eq 0 ]]; then
             print_info "IPv6 连续稳定性检测通过，平滑切换锁定 ipv6_only (纯 IPv4 Google 域名自动走 dns_warp_v4)..."
-            _commit_verified_warp_candidate "$ep_ip" "$ep_port" "ipv6_only" && return 0
-            return 2
+            rc=0
+            _commit_verified_warp_candidate "$ep_ip" "$ep_port" "ipv6_only" || rc=$?
+            # 仅线上复核受限 (1) 时继续尝试同一入口的 IPv4
+            [[ $rc -eq 1 ]] || return $rc
         elif [[ $rc -eq 2 ]]; then
             print_warn "入口 ${ep_ip}:${ep_port} 隧道不可达，跳过。"
             return 2
@@ -1330,8 +1335,8 @@ probe_warp_endpoint() {
     _probe_candidate_isolated "$ep_ip" "$ep_port" "ipv4_only" || rc=$?
     if [[ $rc -eq 0 ]]; then
         print_info "IPv4 连续稳定性检测通过，平滑切换锁定 ipv4_only..."
-        _commit_verified_warp_candidate "$ep_ip" "$ep_port" "ipv4_only" && return 0
-        return 2
+        _commit_verified_warp_candidate "$ep_ip" "$ep_port" "ipv4_only"
+        return $?
     elif [[ $rc -eq 2 ]]; then
         print_warn "入口 ${ep_ip}:${ep_port} 隧道不可达，跳过。"
         return 2
