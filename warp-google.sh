@@ -128,7 +128,7 @@ acquire_op_lock() {
     mkdir -p "$(dirname "$LOCK_FILE")"
     exec 8>"$LOCK_FILE"
     if ! flock -w 30 8; then
-        exec 8>&- 2>/dev/null || true
+        exec 8>&-
         print_err "另一个 warp-google 任务正在后台运行，请稍后重试。"
         return 1
     fi
@@ -136,7 +136,7 @@ acquire_op_lock() {
 
 release_op_lock() {
     flock -u 8 2>/dev/null || true
-    exec 8>&- 2>/dev/null || true
+    exec 8>&-
 }
 
 generate_random_string() {
@@ -607,7 +607,7 @@ probe_google_exit() {
     local policy_html policy_region="" policy_country_text=""
     policy_html=$(curl -sL $proxy_opt -m 10 -A "$ua" -H "Accept-Language: en-US,en;q=0.9" "https://policies.google.com/terms?hl=en" 2>/dev/null)
     policy_region=$(echo "$policy_html" | grep -oE '"Vcenbf":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4)
-    policy_country_text=$(echo "$policy_html" | grep -A 3 'data-name="country-version"' | tr '\n' ' ')
+    policy_country_text=$(echo "$policy_html" | grep -oE 'data-name="country-version"[^>]*>[^<]*</a>[^<]{1,80}' | head -n 1)
     case "$policy_country_text" in
         *China*) policy_region="CN" ;;
         *"Hong Kong"*) policy_region="HK" ;;
@@ -1650,7 +1650,10 @@ show_menu() {
                 ;;
             3)
                 check_native_songzhong || true
-                check_warp_health 0 || true
+                if ! check_warp_health 0 && [[ -f "$WARP_CONF" ]]; then
+                    print_warn "检测到 WARP 出口异常或疑似送中，正在自动刷新 IP..."
+                    refresh_warp_ip
+                fi
                 read -p "按回车键继续..."
                 ;;
             4)
@@ -1711,7 +1714,10 @@ case "${1:-}" in
         show_status
         ;;
     check)
-        check_warp_health 0
+        if ! check_warp_health 0 && [[ -f "$WARP_CONF" ]]; then
+            print_warn "检测到 WARP 出口异常或疑似送中，正在自动刷新 IP..."
+            refresh_warp_ip
+        fi
         ;;
     logs)
         show_logs

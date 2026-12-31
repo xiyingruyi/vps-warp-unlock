@@ -29,7 +29,9 @@
 
 ## 🔧 相对上游的修复
 
-- **修复受限区短路时 `Gemini可用: 1` 假阳性显示**：`probe_google_exit()` 在 `policies.google.com` / YouTube / `google.cn` 命中受限区提前返回时将 `PROBE_GEMINI_OK` 置为 `skipped`，且 `check_warp_health()` 仅在地区检测通过后才继续探测 `antigravity.google`，避免日志出现 `Google 识别地区: CN | Gemini可用: 1` 的误导。
+- **修复受限区短路时 `Gemini可用: 1` 假阳性显示**：`probe_google_exit()` 在 `policies.google.com` / YouTube / `google.cn` 命中受限区提前返回时将 `PROBE_GEMINI_OK` 置为 `skipped`，且 `check_warp_health()` 仅在地区检测通过后才继续探测 `antigravity.google`，避免日志出现 `Google 识别地区: CN | Gemini可用: 1` 的误导；同时收窄 `country-version` 正则匹配范围，避免整页单行 HTML 触发误判。
+- **修复 `exec 8>&- 2>/dev/null` 吞掉终端提示的 Bug**：移除 `acquire_op_lock()` / `release_op_lock()` 中对 `exec` 的 `2>/dev/null` 重定向，避免安装/刷新后整个交互菜单进程的 `stderr` 被永久重定向到 `/dev/null` 导致 `read -p` 提示文字隐身。
+- **检测受限自动刷新 IP**：交互菜单选项 `3` 与 `warp-google check` 一旦检出 WARP 出口异常或疑似送中，自动调用 `refresh_warp_ip` 轮换新入口/出口。
 - **修复纯 IPv4 宿主机直连 IPv6 字面量刷屏报错**：当检测到宿主机无 IPv6 出口（`VPS_HAS_V6 != "true"`）时，在 Sing-box 路由规则末尾（Google/AI 规则之后、`final: "direct"` 之前）自动追加 `{ "ip_cidr": ["::/0"], "outbound": "block" }`，避免非 Google/AI 的 IPv6 字面量连接（如 Apple CDN `2620:149::/32`）持续向 `sing-box.log` 写入 `connect: network is unreachable`。
 
 ---
