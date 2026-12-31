@@ -1644,7 +1644,15 @@ auto_check_warp() {
 
     local inc_ai
     inc_ai=$(jq -r '.include_ai // false' "$WARP_CONF" 2>/dev/null)
+    local rules_before rules_after
+    rules_before=$(md5sum "$RULES_DIR"/*.srs 2>/dev/null | sort || true)
     download_warp_rulesets "$inc_ai" >/dev/null 2>&1 || true
+    rules_after=$(md5sum "$RULES_DIR"/*.srs 2>/dev/null | sort || true)
+    if [[ -n "$rules_after" && "$rules_after" != "$rules_before" ]] && systemctl is-active warp-unlock.service >/dev/null 2>&1; then
+        systemctl restart warp-unlock.service >/dev/null 2>&1 || true
+        sleep 2
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] RULES_UPDATED reloaded warp-unlock.service" >> "$LOG_FILE"
+    fi
 
     if check_warp_health 1; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] OK region=$(jq -r '.last_region' "$WARP_CONF") ip=$(jq -r '.last_exit_ip' "$WARP_CONF")" >> "$LOG_FILE"

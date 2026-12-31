@@ -35,6 +35,7 @@
 - **修复纯 IPv4 宿主机直连 IPv6 字面量刷屏报错**：当检测到宿主机无 IPv6 出口（`VPS_HAS_V6 != "true"`）时，在 Sing-box 路由规则末尾（Google/AI 规则之后、`final: "direct"` 之前）自动追加 `{ "ip_cidr": ["::/0"], "outbound": "block" }`，避免非 Google/AI 的 IPv6 字面量连接（如 Apple CDN `2620:149::/32`）持续向 `sing-box.log` 写入 `connect: network is unreachable`。
 - **修复 `ipv6_only` 模式下纯 IPv4 Google 域名不可用与 `empty result` 报错**：当回退锁定 `ipv6_only` 时，自动新增 `dns_warp_v4`（`strategy: ipv4_only`，经 WARP 出站）专供无 AAAA 记录的域名（`antigravity.google`、`android.clients.google.com`、`www.googleadservices.com`、`cm.g.doubleclick.net`、`beacons4.gvt2.com`），其余 Google / Gemini / AI 域名仍严格锁定 IPv6，零串台风险。
 - **新增脚本原地更新**：新增交互菜单选项 `7` 与 `warp-google update` 子命令，自动拉取最新版本并做 `bash -n` 校验与差异比对，原子覆盖且不中断现有 WARP 服务。
+- **规则集更新按需重载**：每小时巡检更新 `.srs` 规则集后自动比对哈希，仅在规则文件真有变化时重载 `warp-unlock.service` 使新规则即时生效，无变化时不中断连接。
 
 ---
 
