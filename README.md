@@ -19,8 +19,8 @@
   2. **SOCKS5 / HTTP 本地代理模式**：仅监听 `127.0.0.1:40000` (SOCKS5) 与 `127.0.0.1:40001` (HTTP)，适合 OpenVZ 无 TUN 环境或面板指定出站对接。
 - **高精度防送中检测（对齐 Gemini `1060` 判定）**：
   - 同时校验 `policies.google.com/terms`（`Vcenbf` 与 `Country version`）、YouTube `countryCode`、`gemini.google.com/app` 与 `antigravity.google`，彻底拦截“YouTube 报正常但 Google 政策引擎已送中”的假正常 IP。
-- **双栈联合探测选路（兼容 `antigravity.google`）**：
-  - 自动探测 IPv4 与 IPv6 出口纯净度：两者均干净时自动锁定 `prefer_ipv6`（兼顾纯净 IPv6 主出口与纯 IPv4 域名 `antigravity.google`）；若 IPv4 送中则自动寻优或回退严格单栈，彻底杜绝双栈混流导致 Gemini 间歇性报错。
+- **双栈探测选路（兼容 `antigravity.google`）**：
+  - 有 IPv6 时先探测并锁定严格单栈 `ipv6_only`（纯 IPv4 域名单独经 `dns_warp_v4` 解析），未通过再探测 `ipv4_only`，避免双栈混流导致 Gemini 间歇性报错。
 - **自动拦截 QUIC (UDP 443)**：强制浏览器访问 Google / Gemini 时毫秒级回退到稳定 TCP HTTP/2，避免 WireGuard 环境下浏览器转圈卡死。
 - **每小时无人值守巡检自愈**：内置 `warp-unlock-checker.timer`，检测到送中或隧道异常后二次防抖复测，自动切栈、轮换 Endpoint 或重注册新凭证。
 - **自动清理旧版残留**：首次运行会自动清理早期旧脚本遗留的 `warp0`、`dnsmasq`、`ipset`、`iptables 51820` 及 `/etc/resolv.conf` 写保护锁。
@@ -32,11 +32,11 @@
 - **修复受限区短路时 `Gemini可用: 1` 假阳性显示**：`probe_google_exit()` 在 `policies.google.com` / YouTube / `google.cn` 命中受限区提前返回时将 `PROBE_GEMINI_OK` 置为 `skipped`，且 `check_warp_health()` 仅在地区检测通过后才继续探测 `antigravity.google`，避免日志出现 `Google 识别地区: CN | Gemini可用: 1` 的误导；同时收窄 `country-version` 正则匹配范围，避免整页单行 HTML 触发误判。
 - **修复 `exec 8>&- 2>/dev/null` 吞掉终端提示的 Bug**：移除 `acquire_op_lock()` / `release_op_lock()` 中对 `exec` 的 `2>/dev/null` 重定向，避免安装/刷新后整个交互菜单进程的 `stderr` 被永久重定向到 `/dev/null` 导致 `read -p` 提示文字隐身。
 - **优先严格单栈 `ipv6_only` + 二次稳定性复核**：依托 `dns_warp_v4` 已完整兼容纯 IPv4 域名，选路优先直接锁定 `ipv6_only`（避免 `prefer_ipv6` 在 DNS 竞速或缓存切换时回退到 LAX 送中 IPv4 NAT 池），且每个候选通过后隔 1 秒自动做二次稳定性复核，过滤秒级 US/CN 横跳池。
-- **零断流影子探测 + 死端口秒短路 + 安全回滚**：轮换探测改用独立临时 `sing-box` 实例与临时端口进行影子探测，确认连续两次通过后再一次性平滑切换线上服务（轮换期零无效重启、不污染线上日志）；移除易不通的冷门端口（`1701`/`894`/`854`/`908`），仅保留 `2408`/`500`/`4500`；`TUNNEL_DOWN` 立即跳过；支持 `INT/TERM/HUP` 中断回滚，且轮换全失败时一律恢复原配置备份。
+- **影子探测 + 线上复核 + 失败回滚**：轮换时先用独立临时 `sing-box` 实例与临时端口探测候选，探测阶段不重启线上服务、不写线上日志。候选连续两次通过后才重启 `warp-unlock.service` 切换，并对线上服务再实测一次；未通过则重启回原配置。每次重启会让经过 `warp-unlock.service` 的连接短暂中断。移除易不通的冷门端口（`1701`/`894`/`854`/`908`），仅保留 `2408`/`500`/`4500`；隧道不可达的入口直接跳过；`INT/TERM/HUP` 中断和全部候选失败时恢复原配置备份，重装/切换模式时本次的模式与 AI 分流设置仍会应用到运行中的服务。
 - **修复安全与健壮性细节**：`sing-box` 二进制强制以 `root:root 755` 安装（消除 `tar` 保留 UID 1000 属主的提权风险）；脚本自同步/自更新改用同目录 `mktemp -p "$INSTALL_DIR"` 保证原子替换；宿主机网络栈探测增加重试防误判；`sing-box check` 失败时先验证降级配置再决定是否清理 `.srs`。
 - **修复定时巡检重装后停摆（`NEXT: -`）**：将 `warp-unlock-checker.timer` 从 `OnBootSec + OnUnitActiveSec` 改为 `OnCalendar=hourly`（带随机抖动与 `Persistent=true`）并立即重启定时器，彻底避免重装后不重启机器导致每小时自检永不触发。
 - **修复纯 IPv4 宿主机直连 IPv6 字面量刷屏报错**：当检测到宿主机无 IPv6 出口（`VPS_HAS_V6 != "true"`）时，在 Sing-box 路由规则末尾（Google/AI 规则之后、`final: "direct"` 之前）自动追加 `{ "ip_cidr": ["::/0"], "outbound": "block" }`，避免非 Google/AI 的 IPv6 字面量连接（如 Apple CDN `2620:149::/32`）持续向 `sing-box.log` 写入 `connect: network is unreachable`。
-- **修复 `ipv6_only` 模式下纯 IPv4 Google 域名不可用与 `empty result` 报错**：当回退锁定 `ipv6_only` 时，自动新增 `dns_warp_v4`（`strategy: ipv4_only`，经 WARP 出站）专供无 AAAA 记录的域名（`antigravity.google`、`android.clients.google.com`、`www.googleadservices.com`、`cm.g.doubleclick.net`、`beacons4.gvt2.com`），其余 Google / Gemini / AI 域名仍严格锁定 IPv6，零串台风险。
+- **修复 `ipv6_only` 模式下纯 IPv4 Google 域名不可用与 `empty result` 报错**：当锁定 `ipv6_only` 时，自动新增 `dns_warp_v4`（`strategy: ipv4_only`，经 WARP 出站）专供无 AAAA 记录的内置域名（`antigravity.google`、`www.antigravity.google`、`android.clients.google.com`、`www.googleadservices.com`、`cm.g.doubleclick.net`、`beacons4.gvt2.com`，启用 AI 分流时另加 `openai.com`），按域名精确匹配，其余分流域名仍锁定 IPv6。
 - **新增脚本原地更新与防缓存落盘**：新增交互菜单选项 `7` 与 `warp-google update` 子命令（带防缓存时间戳、首行与 `bash -n` 校验、原子覆盖并自动重启菜单）；同步加固首次安装 `persist_self_script()` 的防缓存与校验逻辑。
 - **规则集更新按需重载**：每小时巡检更新 `.srs` 规则集后自动比对哈希，仅在规则文件真有变化时重载 `warp-unlock.service` 使新规则即时生效，无变化时不中断连接。
 
