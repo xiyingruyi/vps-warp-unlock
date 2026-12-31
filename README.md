@@ -71,9 +71,7 @@ warp-google uninstall # 彻底卸载并恢复纯净网络
 
 ## 📋 默认分流范围
 
-脚本采用 **[SagerNet/sing-geosite](https://github.com/SagerNet/sing-geosite/tree/rule-set) 规则集 + 内置兜底域名后缀** 双重匹配（每小时巡检时自动更新 `.srs` 规则集）：
-
-### 使用的远程分流规则集
+脚本使用 **[SagerNet/sing-geosite](https://github.com/SagerNet/sing-geosite/tree/rule-set)** 的 `.srs` 规则集进行分流（每小时巡检时自动更新）：
 
 | 规则集 | 启用条件 | GitHub 页面 | 原始 `.srs` 下载链接 |
 | --- | --- | --- | --- |
@@ -81,10 +79,3 @@ warp-google uninstall # 彻底卸载并恢复纯净网络
 | `geosite-google-gemini.srs` | 默认启用 | [geosite-google-gemini.srs](https://github.com/SagerNet/sing-geosite/blob/rule-set/geosite-google-gemini.srs) | [Raw](https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google-gemini.srs) |
 | `geosite-openai.srs` | 可选（安装时接管 AI 选 `y`） | [geosite-openai.srs](https://github.com/SagerNet/sing-geosite/blob/rule-set/geosite-openai.srs) | [Raw](https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs) |
 | `geosite-anthropic.srs` | 可选（安装时接管 AI 选 `y`） | [geosite-anthropic.srs](https://github.com/SagerNet/sing-geosite/blob/rule-set/geosite-anthropic.srs) | [Raw](https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-anthropic.srs) |
-
-### 内置兜底域名范围
-
-- **Google 核心与 Play 商店**：`google.com`、`googleapis.com`、`gstatic.com`、`googleusercontent.com`、`gvt1~3.com`、`ggpht.com`、`xn--ngstr-lra8j.com`、`android.com`、`googleplay.com` 等
-- **YouTube**：`youtube.com`、`youtu.be`、`yt.be`、`ytimg.com`、`googlevideo.com`
-- **Google AI 矩阵**：`gemini.google.com`、`aistudio.google.com`、`ai.google.dev`、`makersuite.google.com`、`generativelanguage.googleapis.com`、`notebooklm.google.com`、`jules.google.com`、`labs.google`、`deepmind.com`、`deepmind.google`、`antigravity.google`、`antigravity.dev`
-- **可选扩展（启用 AI 分流时）**：`openai.com`、`chatgpt.com`、`oaistatic.com`、`oaiusercontent.com`、`claude.ai`、`anthropic.com`
