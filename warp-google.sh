@@ -1095,12 +1095,20 @@ probe_warp_endpoint() {
 
     if [[ $v4_ok -eq 1 && $v6_ok -eq 1 ]]; then
         print_info "IPv4 与 IPv6 均未送中，锁定 prefer_ipv6 (兼顾全栈与 antigravity.google)..."
-        apply_and_test_warp_candidate "$ep_ip" "$ep_port" "prefer_ipv6" >/dev/null 2>&1 || true
-        return 0
+        if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "prefer_ipv6" >/dev/null 2>&1; then
+            return 0
+        fi
+        print_warn "锁定 prefer_ipv6 后复测异常，尝试回退 ipv4_only..."
+        if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv4_only" >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
     elif [[ $v4_ok -eq 1 ]]; then
         print_info "仅 IPv4 未送中，锁定 ipv4_only..."
-        apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv4_only" >/dev/null 2>&1 || true
-        return 0
+        if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv4_only" >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
     elif [[ $v6_ok -eq 1 ]]; then
         return 10
     fi
